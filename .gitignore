@@ -1,0 +1,12 @@
+data/
+*.csv
+*.xlsx
+*.rds
+*_cache/
+*_files/
+.ipynb_checkpoints/
+.Rproj.user/
+.Rhistory
+.RData
+*.pt
+*.pth
