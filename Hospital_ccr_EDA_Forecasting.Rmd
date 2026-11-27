@@ -1,0 +1,478 @@
+---
+title: "Hospital_ccr_EDA_Forecasting"
+author: "FrancesW"
+date: "2026-11-25"
+output: 
+  html_document:
+    toc: true
+    toc_float: true
+    theme: flatly
+    code_folding: hide
+    self_contained: true
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = TRUE,
+  warning = FALSE,
+  message = FALSE,
+  fig.width  = 6,
+  fig.height = 4,
+  dpi        = 300)
+library(tidyverse)  # Loads dplyr (%>%, group_by, summarise), ggplot2, tidyr, readr
+library(fixest)     # For TWFE (feols, etable)
+library(ranger)     # For Random Forest
+library(usmap)      # For U.S. map plotting
+library(scales)
+setwd("C:/Users/sprin/Desktop/B project")
+df=read.csv("dfccr_38100x122.csv", header=TRUE)
+df <- df %>%
+  select(-c(optotrev, iptotrev, prog_net_chg, margin, ipancrev, opancrev, 
+            medi_amt_payable, prog_chg))
+```
+
+## Step 1. Load imputed clean data and perform EDA
+1. Count unique provider numbers in each year
+```{r}
+hospital_counts <- df %>%
+  group_by(year) %>%
+  summarise(
+    unique_hospitals = n_distinct(pn)
+  )
+print(hospital_counts)
+```
+
+2. Plot 2019 hospital count by state
+```{r}
+df2019 <- df %>% 
+  filter(year == 2019)
+
+state_counts <- df2019 %>%
+  group_by(state) %>%
+  summarise(hospital_count = n_distinct(pn))
+
+plot_usmap(data = state_counts, values = "hospital_count", 
+           color = "white", linewidth = 0.4) +
+  scale_fill_continuous(low = "#e0f7fa", high = "#0d47a1", 
+                        name = "Hospitals", label = scales::comma) +
+  labs(title = "Hospital Count by U.S. State (2019)") +
+  theme(
+    legend.position = "right",
+    plot.title = element_text(size = 14, face = "bold")
+  )
+```
+
+3. Visualize overall CCR distribution
+```{r}
+ggplot(df, aes(x = ccr_wtd)) +
+  geom_histogram(fill = "lightskyblue", color = "white") +
+  labs(
+    title = "Distribution of Hospital Cost-to-Charge Ratio",
+    x = "Cost-to-Charge Ratio (ccr)",
+    y = "Number of Hospitals"
+  ) +
+  theme_minimal()
+```
+
+4. Boxplot CCR by hospital ownership group
+```{r}
+df_group <- df %>%
+  mutate(ownership_group = case_when(
+      control_type %in% c(1, 2) ~ "Non-Profit",
+      control_type %in% c(3, 4, 5, 6) ~ "Private",
+      TRUE ~ "Government")
+  )
+
+ggplot(df_group, aes(x = ownership_group, y = ccr_wtd, fill = ownership_group)) +
+  geom_boxplot(width = 0.5, alpha = 0.9) +
+  scale_fill_manual(values = c("Non-Profit" = "skyblue", 
+                               "Private" = "steelblue", 
+                               "Government" = "deepskyblue")) +
+  theme_bw(base_size = 12) +
+  theme(legend.position = "none") +
+  labs(
+    title = "Cost-to-Charge Ratio by Hospital Ownership Type",
+    x = "Ownership Type",
+    y = "Cost-to-Charge Ratio (ccr)"
+  )
+```
+
+5. Explore temporal trend of overall CCR
+```{r}
+df_trend <- df %>%
+  group_by(year) %>%
+  summarise(
+    mean_ccr   = mean(ccr_wtd),
+    median_ccr = median(ccr_wtd),
+    q25        = quantile(ccr_wtd, 0.25),
+    q75        = quantile(ccr_wtd, 0.75),
+    .groups    = "drop"
+  )
+ggplot(df_trend, aes(x = year)) +
+  geom_ribbon(
+    aes(ymin = q25, ymax = q75, fill = "25th–75th Percentile (IQR)"),
+    alpha = 0.3
+  ) +
+  # Mean Trajectory
+  geom_line(aes(y = mean_ccr, color = "Mean", linetype = "Mean"), linewidth = 0.6) +
+  geom_point(aes(y = mean_ccr, color = "Mean"), size = 1.6) +
+  # Median Trajectory
+  geom_line(aes(y = median_ccr, color = "Median", linetype = "Median"), linewidth = 0.6) +
+  geom_point(aes(y = median_ccr, color = "Median"), size = 1.6) +
+  # Colors, Linetypes, and Axis Breaks
+  scale_fill_manual(name = NULL, values = c("25th–75th Percentile (IQR)" = "skyblue")) +
+  scale_color_manual(name = NULL, values = c("Mean" = "navy", "Median" = "dodgerblue")) +
+  scale_linetype_manual(name = NULL, values = c("Mean" = "solid", "Median" = "solid")) +
+  scale_x_continuous(breaks = sort(unique(df_trend$year))) +
+  theme_bw(base_size = 12) +
+  theme(
+    legend.position = "top",
+    panel.grid.minor = element_blank(),
+    plot.title = element_text( size = 13),
+    axis.title = element_text()
+  ) +
+  labs(
+    title = "Macro Temporal Trend of Hospital Cost-to-Charge Ratio",
+    x = "Fiscal Year",
+    y = "Cost-to-Charge Ratio (ccr)"
+  )
+```
+
+6. Explore individual hospital trajectory
+```{r}
+set.seed(42)
+sampled_pns <- df %>%
+  distinct(pn) %>%
+  slice_sample(n = 40) %>%
+  pull(pn)
+
+df_sample <- df %>%
+  filter(pn %in% sampled_pns)
+
+ggplot(df_sample, aes(x = year, y = ccr_wtd, group = pn)) +
+  geom_line(color = "dodgerblue", alpha = 0.6, linewidth = 0.65) +
+  geom_point(color = "steelblue", alpha = 0.8,size = 1.3) +
+  scale_x_continuous(breaks = sort(unique(df$year))) +
+  theme_bw(base_size = 12) +
+  theme(
+    panel.grid.minor = element_blank(),
+    plot.title = element_text(face = "bold", size = 13),
+    axis.title = element_text()
+  ) +
+  labs(
+    title = "Individual Hospital Cost-to-Charge Ratio Trajectory (n = 40 hospitals)",
+    subtitle = "Evaluating Within-Hospital Persistence vs. Volatility (2011–2019)",
+    x = "Fiscal Year",
+    y = "Cost-to-Charge Ratio (ccr)"
+  )
+```
+
+## Step 2. Forecast hospital CCR using dynamic panel modeling 
+7. ACF & PACF with Dynamic Lag Structure (for 9 years, Lag1 through Lag5 is standard)
+```{r}
+#  Filter to have balanced 9-year hospitals for lag
+df_balanced <- df %>%
+  arrange(pn, year) %>%
+  group_by(pn) %>%
+  filter(n() == 9, all(diff(year) == 1), sd(ccr_wtd) > 0) %>%
+  ungroup()
+
+#  Compute ACF and PACF (lags 1 to 5) for each hospital
+calc_unit_acf <- function(x) {
+  a <- acf(x, lag.max = 5, plot = FALSE)
+  p <- pacf(x, lag.max = 5, plot = FALSE)
+  
+  bind_rows(
+    tibble(
+      type  = "ACF (Total Autocorrelation)",
+      lag   = as.numeric(a$lag),
+      value = as.numeric(a$acf)
+    ) %>% filter(lag >= 1),
+    tibble(
+      type  = "PACF (Partial Autocorrelation)",
+      lag   = as.numeric(p$lag),
+      value = as.numeric(p$acf)
+    )
+  )
+}
+
+panel_corr <- df_balanced %>%
+  group_by(pn) %>%
+  reframe(calc_unit_acf(ccr_wtd)) %>%
+  group_by(type, lag) %>%
+  summarise(
+    mean_val = mean(value, na.rm = TRUE),
+    q25      = quantile(value, 0.25, na.rm = TRUE),
+    q75      = quantile(value, 0.75, na.rm = TRUE),
+    .groups  = "drop"
+  )
+
+#  Plot Panel-Averaged ACF & PACF with Cross-Hospital IQR
+ggplot(panel_corr, aes(x = lag, y = mean_val)) +
+  geom_hline(yintercept = 0, color = "grey40", linewidth = 0.6) +
+  # Cross-hospital IQR error bars showing dispersion
+  geom_errorbar(aes(ymin = q25, ymax = q75), 
+                width = 0.18, color = "steelblue", linewidth = 0.8) +
+  # Lollipop stems and points for mean autocorrelation
+  geom_segment(aes(xend = lag, y = 0, yend = mean_val), 
+               color = "dodgerblue", linewidth = 1) +
+  geom_point(color = "navy", size = 2) +
+  facet_wrap(~type) +
+  scale_x_continuous(breaks = 1:5) +
+  coord_cartesian(ylim = c(-0.5, 1.0)) +
+  theme_bw(base_size = 12) +
+  theme(
+    panel.grid.minor = element_blank(),
+    strip.background = element_rect(fill = "lightskyblue", color = "grey40"),
+    strip.text = element_text(face = "bold", size = 11),
+    plot.title = element_text(face = "bold", size = 12),
+    axis.title = element_text()
+  ) +
+  labs(
+    title = "Panel-Averaged ACF & PACF of Hospital Cost-to-Charge Ratio",
+    subtitle = "Mean across 9-year hospitals with IQR range bars (25th–75th percentile)",
+    x = "Lag Order (Years)",
+    y = "Correlation Coefficient"
+  )
+```
+
+8.  Dynamic Panel Modeling with AR(2) Two Way Fixed Effects (TWFE)
+```{r}
+# Enforce strict chronological order
+df <- df %>%
+  arrange(pn, year) %>%
+  mutate(across(where(is.character), ~ factor(.x, levels = sort(unique(.x)))))
+
+#  Select all predictors
+id_and_target  <- c("pn", "year", "ccr_wtd")
+raw_predictors <- setdiff(names(df), id_and_target)
+
+# Build AR(2) target lags (t-1, t-2) and t-1 raw predictors 
+df_lagged <- df %>%
+  group_by(pn) %>%
+  mutate(
+    ccr_lag1 = if_else(year - lag(year, 1) == 1, lag(ccr_wtd, 1), NA_real_),
+    ccr_lag2 = if_else(year - lag(year, 2) == 2, lag(ccr_wtd, 2), NA_real_),
+    across(
+      all_of(raw_predictors),
+      ~ if_else(year - lag(year, 1) == 1, lag(.x, 1), .x[NA_integer_]),
+      .names = "{.col}_lag1"
+    )
+  ) %>%
+  ungroup() %>%
+  filter(!is.na(ccr_lag1), !is.na(ccr_lag2))
+
+# Temporal Train / Test Split (Train: 2011–2018, Test: 2019)
+test_year     <- max(df_lagged$year)
+last_train_yr <- max(df_lagged$year[df_lagged$year < test_year])
+
+# Carry forward the final training year effect (gamma_2018) 
+df_lagged <- df_lagged %>%
+  mutate(year_fe = pmin(year, last_train_yr))
+
+train_df <- df_lagged %>% filter(year < test_year)
+test_df  <- df_lagged %>% filter(year == test_year, pn %in% unique(train_df$pn))
+
+# Estimate Dynamic AR(2) TWFE on all raw t-1 columns 
+lagged_predictor_names <- paste0(raw_predictors, "_lag1")
+rhs_terms    <- paste(c("ccr_lag1", "ccr_lag2", lagged_predictor_names), collapse = " + ")
+twfe_formula <- as.formula(paste("ccr_wtd ~", rhs_terms, "| pn + year_fe"))
+
+model_twfe <- feols(
+  fml       = twfe_formula,
+  data      = train_df,
+  vcov      = ~pn,
+  fixef.rm  = "none"   # Prevents dropping 1-row training hospitals needed for 2019 forecasts
+)
+
+# Print AR(1) and AR(2) coefficients with hospital-clustered standard errors
+etable(model_twfe, keep = c("ccr_lag1", "ccr_lag2"))
+
+# Align test_df strictly to hospitals with an estimated fixed effect and predict 2019
+estimated_pns <- names(fixef(model_twfe)$pn)
+
+test_df <- df_lagged %>%
+  filter(year == test_year, as.character(pn) %in% estimated_pns) %>%
+  mutate(pred_twfe = predict(model_twfe, newdata = .))
+
+stopifnot(sum(is.na(test_df$pred_twfe)) == 0)
+
+rmse_twfe <- sqrt(mean((test_df$ccr_wtd - test_df$pred_twfe)^2))
+mae_twfe  <- mean(abs(test_df$ccr_wtd - test_df$pred_twfe))
+
+cat(sprintf("Dynamic AR(2) TWFE (2019 Test Set, N = %d) -> RMSE: %.6f | MAE: %.6f\n",
+            nrow(test_df), rmse_twfe, mae_twfe))
+```
+
+9. Plot Actual vs. TWFE Predicted 2019 CCR
+```{r}
+axis_limits <- c(0, 1.15)
+axis_breaks <- seq(0, 1.0, by = 0.25)  
+
+ggplot(test_df, aes(x = pred_twfe, y = ccr_wtd)) +
+  geom_point(alpha = 0.40, color = "steelblue") +
+  geom_abline(slope = 1, intercept = 0, color = "red", 
+              linetype = "dashed", linewidth = 0.6) +
+  scale_x_continuous(
+    limits = axis_limits,
+    breaks = axis_breaks,
+    labels = scales::number_format(accuracy = 0.01)
+  ) +
+  scale_y_continuous(
+    limits = axis_limits,
+    breaks = axis_breaks,
+    labels = scales::number_format(accuracy = 0.01)
+  ) +
+  coord_fixed(ratio = 1) +
+    labs(
+    title = "Actual vs. TWFE Predicted 2019 CCR",
+    x = "Predicted CCR",
+    y = "Actual CCR"
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(
+    panel.border = element_rect(color = "black", fill = NA, linewidth = 0.5),
+    plot.title   = element_text( hjust = 0.5)
+  )
+```
+
+10. Random Forest ranger() model tuning
+```{r}
+set.seed(123)
+
+feature_cols <- c("ccr_lag1", "ccr_lag2", paste0(raw_predictors, "_lag1"))
+rf_formula   <- as.formula(paste("ccr_wtd ~", paste(feature_cols, collapse = " + ")))
+n_threads    <- max(1L, parallel::detectCores() - 1L)
+
+# Temporal Validation Tuning (Train: 2011–2017 -> Validate: 2018)
+val_year  <- max(train_df$year)
+sub_train <- train_df %>% filter(year < val_year)
+sub_val   <- train_df %>% filter(year == val_year)
+
+p <- length(feature_cols)
+tuning_grid <- expand_grid(
+  mtry          = unique(pmax(1L, as.integer(
+    c(floor(0.60 * p),  floor(0.70 * p))    
+  ))),
+  min.node.size = c(20L)
+) %>%
+  mutate(val_rmse = NA_real_)
+
+for (i in seq_len(nrow(tuning_grid))) {
+  fit_val <- ranger(
+    formula                   = rf_formula,
+    data                      = sub_train,
+    num.trees                 = 250,   
+    mtry                      = tuning_grid$mtry[i],
+    min.node.size             = tuning_grid$min.node.size[i],
+    respect.unordered.factors = "order",
+    num.threads               = n_threads,
+    seed                      = 42
+  )
+  preds_val <- predict(fit_val, data = sub_val)$predictions
+  tuning_grid$val_rmse[i] <- sqrt(mean((sub_val$ccr_wtd - preds_val)^2))
+}
+
+best_params <- tuning_grid %>% slice_min(val_rmse, n = 1, with_ties = FALSE)
+print(best_params)
+```
+
+12.AR(2) Random Forest prediction
+```{r}
+# 6. Refit Final Random Forest on Full Training Window (2011–2018) at 1,000 Trees
+model_rf <- ranger(
+  formula                   = rf_formula,
+  data                      = train_df,
+  num.trees                 = 500,
+  mtry                      = best_params$mtry,
+  min.node.size             = best_params$min.node.size,
+  importance                = "permutation",
+  respect.unordered.factors = "order",
+  num.threads               = n_threads,
+  seed                      = 42
+)
+
+print(model_rf)
+
+# Generate 2019 Out-of-Sample Predictions
+test_df <- test_df %>%
+  mutate(pred_rf = predict(model_rf, data = test_df)$predictions)
+
+stopifnot(sum(is.na(test_df$pred_rf)) == 0)
+
+if (exists("twfe_ref")) {
+  stopifnot(identical(as.character(test_df$pn), as.character(twfe_ref$pn)))
+}
+
+rmse_rf <- sqrt(mean((test_df$ccr_wtd - test_df$pred_rf)^2))
+mae_rf  <- mean(abs(test_df$ccr_wtd - test_df$pred_rf))
+
+cat(sprintf("\nDynamic AR(2) Random Forest (2019 Test Set, N = %d) -> RMSE: %.6f | MAE: %.6f\n", nrow(test_df), rmse_rf, mae_rf))
+```
+
+13 Display RF top 15 important features
+```{r}
+top15 <- round(sort(importance(model_rf), decreasing = TRUE)[1:15], 4)
+
+imp_df <- tibble(
+  feature    = names(top15),
+  importance = as.numeric(top15)
+)
+
+ggplot(imp_df, aes(x = reorder(feature, importance), y = importance)) +
+  geom_col(fill = "skyblue", width = 0.72) +
+  geom_text(
+    aes(label = sprintf("%.4f", importance)),
+    hjust = -0.15,
+    size = 3.2,
+    color = "black"
+  ) +
+  coord_flip() +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.16))) +  # Adds right margin for labels
+  labs(
+    title    = "Top 15 Most Important Features (Random Forest)",
+    subtitle = "Predicting Hospital Cost-to-Charge Ratio (ccr)",
+    x        = NULL,
+    y        = "Node Importance"
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(
+    plot.title         = element_text(face = "bold", size = 12),
+    plot.subtitle      = element_text( size = 12),
+    panel.grid.major.y = element_blank(),
+    panel.grid.minor   = element_blank(),
+    axis.text.y        = element_text(color = "black", size = 10)
+  )
+```
+
+14. Plot Actual vs. RF Predicted 2019 CCR
+```{r}
+axis_limits <- c(0, 1.15)
+axis_breaks <- seq(0, 1.0, by = 0.25)  
+
+ggplot(test_df, aes(x = pred_rf, y = ccr_wtd)) +
+  geom_point(alpha = 0.40, color = "#1B7837") +
+  geom_abline(slope = 1, intercept = 0, color = "red", linetype = "dashed", linewidth = 0.6) +
+  scale_x_continuous(
+    limits = axis_limits,
+    breaks = axis_breaks,
+    labels = scales::number_format(accuracy = 0.01)
+  ) +
+  scale_y_continuous(
+    limits = axis_limits,
+    breaks = axis_breaks,
+    labels = scales::number_format(accuracy = 0.01)
+  ) +
+  coord_fixed(ratio = 1) +
+  labs(
+    title = "Actual vs. Random Forest Predicted 2019 CCR",
+    x = "Predicted CCR",
+    y = "Actual CCR"
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(
+    panel.border = element_rect(color = "black", fill = NA, linewidth = 0.5),
+    plot.title   = element_text( hjust = 0.5)
+  )
+```
+
