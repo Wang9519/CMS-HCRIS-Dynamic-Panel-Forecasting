@@ -12,7 +12,7 @@ This repository presents a reproducible longitudinal forecasting pipeline benchm
 
 -   **Temporal Train / Validation / Test Split:** Trained on 2011–2018 panel observations (`2011–2017` training  / `2018` validation for hyperparameter tuning) and evaluated out-of-sample on the 2019 target.
 -   **Lagged Predictor Framework:** All models rely on observable $t-1$ and $t-2$ hospital characteristics and lagged CCR dynamics (`ccr_lag1`, `ccr_lag2`) to prevent look-ahead bias.
--   **Econometric & ML/DL Benchmark:** Dynamic TWFE (`fixest`) and Random Forest (`ranger`) in R; gradient-boosted trees (`xgboost`) and neural network (`Residual MLP`) modeling in Python.
+-   **Econometric & ML/DL Benchmark:** Dynamic TWFE (`fixest`) and Random Forest (`ranger`) in R; gradient-boosted trees (`xgboost`) and neural network (`RealMLP`) modeling in Python.
 
 ### Repository Structure
 
